@@ -1,0 +1,116 @@
+name: seal-build
+
+# Authored by the sealed-libraries builder: upstream k8s.io/client-go (the
+# published staging mirror of kubernetes/kubernetes) ships no GitHub Actions CI.
+# Kubernetes v1.32.0 was built and tested with Go 1.23.3 (build/build-image/cross
+# VERSION v1.32.0-go1.23.3), and its hack/make-rules/test.sh runs `go test -race`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Go package pattern(s) to test; empty runs the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.23.3"
+  GOTOOLCHAIN: local
+  MODULE_PATH: k8s.io/client-go
+  MODULE_VERSION: v0.32.0
+
+jobs:
+  module-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Build module zip with golang.org/x/mod/zip
+        run: |
+          set -euo pipefail
+          HELPER="$RUNNER_TEMP/helper"
+          TREE="$RUNNER_TEMP/tree"
+          DIST="$RUNNER_TEMP/dist"
+          mkdir -p "$HELPER" "$TREE" "$DIST"
+          # Copy the module tree without .git, then drop this sealing workflow so it
+          # does not ship in the module zip (upstream's own .github files stay).
+          tar --exclude=./.git -cf - . | tar -xf - -C "$TREE"
+          # upstream ships no workflows, so the directory held only this file
+          rm -rf "$TREE/.github/workflows"
+          cat > "$HELPER/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	out, err := os.Create(os.Args[3])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer out.Close()
+          	mv := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	if err := zip.CreateFromDir(out, mv, os.Args[4]); err != nil {
+          		log.Fatal(err)
+          	}
+          }
+          EOF
+          cd "$HELPER"
+          go mod init sealhelper
+          go get golang.org/x/mod@v0.24.0
+          go run . "$MODULE_PATH" "$MODULE_VERSION" "$DIST/$MODULE_VERSION.zip" "$TREE"
+          ls -l "$DIST"
+          unzip -l "$DIST/$MODULE_VERSION.zip" | tail -n 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/dist/v0.32.0.zip
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Build
+        run: go build ./...
+      - name: Test (go test -race, as kubernetes hack/make-rules/test.sh)
+        run: |
+          set -uo pipefail
+          go version
+          set +e
+          go test -race -v -count=1 -timeout=40m ${{ inputs.test-filter || './...' }} > "$RUNNER_TEMP/test.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/test.log"
+          echo "================ TEST SUMMARY ================"
+          awk '/^ok[ \t]/{n++} END{print "packages ok: " n+0}' "$RUNNER_TEMP/test.log"
+          awk '/^FAIL[ \t]/{n++} END{print "packages FAIL: " n+0}' "$RUNNER_TEMP/test.log"
+          awk '/^[ \t]*--- PASS:/{n++} END{print "tests passed: " n+0}' "$RUNNER_TEMP/test.log"
+          awk '/^[ \t]*--- FAIL:/{n++} END{print "tests failed: " n+0}' "$RUNNER_TEMP/test.log"
+          awk '/^[ \t]*--- SKIP:/{n++} END{print "tests skipped: " n+0}' "$RUNNER_TEMP/test.log"
+          awk '/WARNING: DATA RACE/{n++} END{print "data races: " n+0}' "$RUNNER_TEMP/test.log"
+          echo "---- skipped tests with reasons ----"
+          awk '/^[ \t]*--- SKIP:/{print; getline; print}' "$RUNNER_TEMP/test.log"
+          echo "go test exit code: $rc"
+          exit $rc
